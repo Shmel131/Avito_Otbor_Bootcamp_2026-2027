@@ -38,6 +38,19 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(np.isfinite(x).all())
         self.assertEqual(x[ids.ravel() == -12, i2i.features.index("my_like")][0], 1)
 
+    def test_extended_pool_preserves_prefix_and_resets_between_queries(self):
+        catalog = array([[item, 1] for item in range(250)])
+        history = array([[item, item, 1, -item - 10, 0] for item in range(250)])
+        requests = array([[row, 1000 + row, 0, -1] for row in range(8)])
+        _, original, _, _ = i2i.generate(history, catalog, requests, 0, 0, 100)
+        _, wide, _, meta = i2i.generate(history, catalog, requests, 0, 0, 130)
+        self.assertTrue(np.all(meta[:, 2] == 130))
+        wide = wide.reshape(-1, 130)
+        np.testing.assert_array_equal(wide[:, :100], original.reshape(-1, 100))
+        for items in wide:
+            self.assertEqual(len(set(items)), 130)
+            np.testing.assert_array_equal(items, wide[0])
+
     def test_future_only_changes_labels(self):
         cut = -DAY
         before = [

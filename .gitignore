@@ -16,3 +16,5 @@ out*/
 catboost_info/
 *.tmp
 .ruff_cache/
+*.pt
+.training.lock

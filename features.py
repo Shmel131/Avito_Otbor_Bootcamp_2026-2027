@@ -16,7 +16,7 @@ K = 100
 NAMES = i2i.features
 
 
-def batches(index, day, threads):
+def batches(index, day, threads, k=K):
     cats = {c: i for i, c in enumerate(sorted({m[0] for m in index.markets}))}
     order = list(range(len(index.markets)))
     if day == 0:
@@ -28,9 +28,9 @@ def batches(index, day, threads):
             index.get("hist", j),
             index.get("cat", j),
             index.get("req", j),
-            -day * DAY,
+            round(-day * DAY),
             cats[index.markets[j][0]],
-            K,
+            k,
         )
 
     with ThreadPoolExecutor(threads) as pool:
@@ -43,15 +43,17 @@ def batches(index, day, threads):
             yield future.result()
 
 
-def fold(index, work, day, threads):
+def fold(index, work, day, threads, k=K):
     if day < 1:
         raise ValueError("Training days start at 1")
     start = time.monotonic()
-    base = work / f"day_{day}"
+    work.mkdir(parents=True, exist_ok=True)
+    base = work / (f"day_{day}" if k == K else f"day_{day}_k{k}")
     signature = hashlib.sha256(
         Path(i2i.__file__).with_name("engine.cpp").read_bytes()
         + Path(__file__).read_bytes()
         + index.meta["signature"].encode()
+        + str(k).encode()
     ).hexdigest()
     meta = base.with_suffix(".json")
     if not meta.exists() or json.loads(meta.read_text())["signature"] != signature:
@@ -63,7 +65,7 @@ def fold(index, work, day, threads):
             base.with_suffix(".y").open("wb") as yfile,
             base.with_suffix(".groups").open("wb") as mfile,
         ):
-            for x, _, y, m in batches(index, day, threads):
+            for x, _, y, m in batches(index, day, threads, k):
                 if not len(m):
                     continue
                 x.tofile(xfile)

@@ -25,6 +25,7 @@ struct Action {
 struct Visit {
     int item, first, last, view = -NEVER, fav = -NEVER, msg = -NEVER;
     int views = 0, recent = 0, dwell = 0;
+    int last_dwell = -1, previous = -1, next = -1;
     bool contacted() const { return msg != -NEVER; }
     bool liked() const { return fav != -NEVER; }
 };
@@ -41,11 +42,20 @@ struct Item {
     int users = 0, views = 0, likes = 0, contacts = 0, u1 = 0, u6 = 0, u24 = 0, u72 = 0, f24 = 0,
         m6 = 0, m24 = 0, m72 = 0;
     float trend = 0;
+    int long_views = 0, repeat = 0, instant = 0, delayed = 0, m1 = 0, f6 = 0;
+    float fresh = 0;
     vector<pair<int, int>> postings;
     void observe(const Visit &v) {
         first = min(first, v.first);
         last = max(last, v.last);
         ++users;
+        long_views += v.dwell >= 45;
+        repeat += v.views >= 2;
+        instant += v.contacted() && v.msg - v.first < 180;
+        delayed += v.contacted() && v.msg - v.first >= 1800;
+        fresh += time_decay(-v.last, 1200);
+        m1 += v.msg >= -H;
+        f6 += v.fav >= -6 * H;
         views += v.views;
         likes += v.liked();
         contacts += v.contacted();
@@ -71,9 +81,17 @@ struct Neighbor {
     float sim = 0, anchor = 0;
     int matches = 0, time = 0;
     float delta = 0;
+    int seed = -1;
+};
+struct Transition {
+    float forward = 0, backward = 0, next = 0, contact = 0, like = 0, recent = 0;
+    int fast = 0, min_gap = NEVER;
+    float weight() const { return forward + backward + next + 4 * contact + 1.5f * like; }
 };
 struct Candidate {
     int id, self = -1, rank = 0;
+    float session = 0, future_msg = 0, direct = 0, multi = 0;
+    Transition tr{};
     float personal = 0, knn = 0, score = 0;
     int co = 0, co_msg = 0, co_fav = 0, after = 0, near = 0, from_anchor = 0, anchor_msg = 0;
     float mass = 0, msg = 0, fav = 0, close = 0, top = 0, best = 0, anchor_mass = 0;
@@ -93,6 +111,7 @@ struct Market {
     vector<Profile> people;
     vector<Query> queries;
     vector<int> popular;
+    unordered_map<int, unordered_map<int, Transition>> transitions;
     unordered_map<int, vector<int>> local;
     // Reuse these tables across queries. Reset just the entries touched by a query.
     vector<int> peer_at, cand_at;
@@ -177,6 +196,11 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
                 v.view = a.t;
                 if (i < m && events[i].user == u && events[i].t - a.t < 600)
                     v.dwell = max(v.dwell, events[i].t - a.t);
+                v.last_dwell = i < m && events[i].user == u && events[i].t - a.t < 600
+                                   ? events[i].t - a.t : -1;
+                v.next = v.last_dwell >= 0 ? events[i].item : -1;
+                v.previous = i > 1 && events[i-2].user == u && a.t - events[i-2].t < 600
+                                 ? events[i-2].item : -1;
                 if (a.t >= -6 * H) {
                     anchor = a.item;
                     at = a.t;
@@ -223,6 +247,36 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
     }
     if (queries.empty())
         return;
+    // Exact local event order. Only the source anchors requested at this
+    // cutoff need outgoing edges. No label or future event enters the counts.
+    for (const auto &q : queries)
+        transitions.try_emplace(q.anchor);
+    for (int i = 0; i < int(events.size()); ++i) {
+        const auto &a = events[i];
+        if (a.kind != VIEW) continue;
+        auto src = transitions.find(a.item);
+        if (src == transitions.end()) continue;
+        for (int step : {-1, 1}) {
+            for (int r = 1; r <= 12; ++r) {
+                int j = i + step * r;
+                if (j < 0 || j >= int(events.size())) break;
+                const auto &b = events[j];
+                int dt = abs(b.t - a.t);
+                if (b.user != a.user || dt > 1800) break;
+                if (b.item == a.item || !items[b.item].active) continue;
+                auto &e = src->second[b.item];
+                const float w = time_decay(dt, 600) / sqrtf(float(r));
+                if (step > 0) e.forward += w;
+                else e.backward += w;
+                if (r == 1 && step > 0) e.next += w;
+                e.contact += w * (b.kind == MSG) * (step > 0 ? 1.f : .5f);
+                e.like += w * (b.kind == FAV);
+                e.recent += w * time_decay(-a.t, 2 * D);
+                e.fast += dt <= 60;
+                e.min_gap = min(e.min_gap, dt);
+            }
+        }
+    }
     // Cap the number of peer profiles traversed for a viral item.
     for (int j = 0; j < int(items.size()); j++) {
         auto &it = items[j];
@@ -326,6 +380,37 @@ const vector<string> names = {"retrieval",
                               "anchor_contacted",
                               "anchor_liked",
                               "market_size",
+                              "my_last_dwell",
+                              "my_next_anchor",
+                              "my_prev_anchor",
+                              "my_share",
+                              "repeat_rate",
+                              "long_rate",
+                              "instant_rate",
+                              "delayed_rate",
+                              "delayed_fraction",
+                              "favorites_6h",
+                              "contacts_1h",
+                              "fresh_20m",
+                              "moment_20m",
+                              "conversion_6h",
+                              "session_mass",
+                              "contact_after_seed",
+                              "direct_mass",
+                              "multi_mass",
+                              "multi_share",
+                              "edge_forward",
+                              "edge_reverse",
+                              "edge_next",
+                              "edge_msg",
+                              "edge_fav",
+                              "edge_recent",
+                              "edge_fast",
+                              "edge_min_gap",
+                              "edge_cosine",
+                              "edge_fraction",
+                              "edge_cvr",
+                              "contact_lift",
                               "category"};
 
 void Market::recommend(const Query &q, int k, int category, Output &out) {
@@ -395,6 +480,7 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
             if (similarity > p.delta || p.matches == 0) {
                 p.time = v.last;
                 p.delta = similarity;
+                p.seed = id;
             }
             p.sim += similarity;
             ++p.matches;
@@ -426,6 +512,11 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
             float w = p.sim * (.32f + .68f * time_decay(-v.last, 8 * D));
             ++c.co;
             c.mass += w;
+            c.session += w * time_decay(gap, 600);
+            c.multi += p.matches > 1 ? w : 0.f;
+            c.direct += (v.previous == p.seed || v.next == p.seed) ? w : 0.f;
+            if (v.msg >= p.time && v.msg - p.time < D)
+                c.future_msg += w * time_decay(v.msg - p.time, 3 * H);
             c.top = max(c.top, w);
             c.best = max(c.best, float(p.matches));
             if (v.contacted()) {
@@ -454,7 +545,7 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
     add_hot(popular, 140);
     if (local.count(anchor.loc))
         add_hot(local.at(anchor.loc), 80);
-    if (int(candidates.size()) < k)
+    if (int(candidates.size()) < min(k, 100))
         add_hot(popular, int(popular.size()));
     float peak = popular.empty() ? 0.f : items[popular[0]].trend;
     float top = 0;
@@ -473,11 +564,73 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
         c.score = 1.9f * c.personal + local_prior * (.46f * sqrtf(rel) + 1.25f * sqrtf(affinity) +
                                                      .12f * log1pf(c.co_msg));
     }
-    int count = min(k, int(candidates.size()));
     auto cmp = [&](const Candidate &a, const Candidate &b) {
         return tie(a.score, items[a.id].raw) > tie(b.score, items[b.id].raw);
     };
-    partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(), cmp);
+    // Preserve the original top 100. Allocate the extra slots to complementary
+    // rankings over the remaining items, rather than letting one source fill them.
+    const auto &edges = transitions.at(q.anchor);
+    for (auto &c : candidates) {
+        const auto edge = edges.find(c.id);
+        if (edge != edges.end()) c.tr = edge->second;
+    }
+    // Insert candidates unique to the transition graph only outside top 100.
+    // Append before sorting the old prefix, while cand_at still holds offsets.
+    int original = int(candidates.size());
+    if (k > 220)
+        for (const auto &[id, edge] : edges)
+            if (cand_at[id] == -1)
+                candidate(id).tr = edge;
+    int first_count = min({k, 100, original});
+    partial_sort(candidates.begin(), candidates.begin() + first_count, candidates.begin() + original, cmp);
+    if (k > first_count) {
+        vector<int> order, selected;
+        vector<uint8_t> used(candidates.size(), 0);
+        int pool_size = original;
+        auto extend = [&](int quota, auto value) {
+            order.clear();
+            for (int j = first_count; j < pool_size; ++j)
+                if (!used[j]) order.push_back(j);
+            const int count = min({quota, k - first_count - int(selected.size()), int(order.size())});
+            partial_sort(order.begin(), order.begin() + count, order.end(), [&](int a, int b) {
+                float left = value(candidates[a]), right = value(candidates[b]);
+                return left == right ? cmp(candidates[a], candidates[b]) : left > right;
+            });
+            for (int j = 0; j < count; ++j) {
+                used[order[j]] = 1;
+                selected.push_back(order[j]);
+            }
+        };
+        const int old_extra = min(k, 220) - first_count;
+        extend(old_extra / 3, [&](const Candidate &c) {
+            const auto &item = items[c.id];
+            return (c.msg + .40f * c.fav + .05f * c.after + .025f * c.anchor_msg)
+                   / sqrtf(5.f + item.users) + .02f * c.personal;
+        });
+        extend(old_extra / 3, [&](const Candidate &c) {
+            const auto &item = items[c.id];
+            const auto p = prefs.find(item.loc);
+            const float loc = p == prefs.end() ? 0.f : float(p->second.n) / max(1, size);
+            return (1.f + .8f * (item.loc == anchor.loc) + loc)
+                   * (item.trend + 2.f * item.m6 + .55f * item.f24);
+        });
+        extend(old_extra - int(selected.size()), [](const Candidate &c) { return c.score; });
+        if (k > 220) {
+            pool_size = int(candidates.size());
+            extend(k - first_count - int(selected.size()), [&](const Candidate &c) {
+                return (c.tr.weight() + c.tr.recent + 3.f * c.future_msg + c.session)
+                       / sqrtf(5.f + items[c.id].users) + .01f * c.score;
+            });
+        }
+        vector<Candidate> extra;
+        extra.reserve(selected.size());
+        for (int j : selected) extra.push_back(candidates[j]);
+        for (int j = first_count; j < int(candidates.size()); ++j)
+            cand_at[candidates[j].id] = -1;
+        candidates.resize(first_count);
+        candidates.insert(candidates.end(), extra.begin(), extra.end());
+    }
+    int count = min(k, int(candidates.size()));
     out.meta.insert(out.meta.end(), {q.pos, int(q.truth.size()), count});
     for (int r = 0; r < count; r++) {
         auto &c = candidates[r];
@@ -559,6 +712,37 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
                            float(anchor_contact),
                            float(anchor_like),
                            float(popular.size()),
+                           float(v.last_dwell),
+                           float(v.next == q.anchor),
+                           float(v.previous == q.anchor),
+                           float(v.views / (1.f + recent)),
+                           float(it.repeat / (it.users + 4.f)),
+                           float(it.long_views / (it.users + 5.f)),
+                           float(it.instant / (it.users + 12.f)),
+                           float(it.delayed / (it.users + 12.f)),
+                           float(it.delayed / (it.contacts + 3.f)),
+                           float(it.f6),
+                           float(it.m1),
+                           float(it.fresh),
+                           float(it.fresh / (it.u6 + 1.f)),
+                           float((it.m6 + .5f) / (it.u6 + 8.f)),
+                           float(c.session),
+                           float(c.future_msg),
+                           float(c.direct),
+                           float(c.multi),
+                           float(c.multi / (.005f + c.mass)),
+                           float(c.tr.forward),
+                           float(c.tr.backward),
+                           float(c.tr.next),
+                           float(c.tr.contact),
+                           float(c.tr.like),
+                           float(c.tr.recent),
+                           float(c.tr.fast),
+                           float(c.tr.min_gap == NEVER ? -1 : c.tr.min_gap),
+                           float(c.tr.weight() / sqrtf((it.users + 2.f) * (anchor.users + 2.f))),
+                           float(c.tr.weight() / (it.users + 5.f)),
+                           float(c.tr.contact / (1.f + c.tr.forward + c.tr.backward)),
+                           float((c.co_msg + .5f) * (it.users + 25.f) / ((it.contacts + 1.f) * (c.co + 10.f))),
                            float(category)};
         if (sizeof(feature) / sizeof(float) != names.size())
             throw logic_error("Feature name mismatch");

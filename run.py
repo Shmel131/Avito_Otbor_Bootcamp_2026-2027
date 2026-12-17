@@ -47,7 +47,18 @@ def save_csv(path, request_ids, strings):
     tmp.replace(path)
 
 
-def infer(source, models, small, extra, blocked, out, threads, main_only=False):
+def infer(
+    source,
+    models,
+    small,
+    extra,
+    blocked,
+    out,
+    threads,
+    main_only=False,
+    scorer=score_batch,
+    fixed=None,
+):
     start = time.monotonic()
     users = extra["user_id"].to_numpy()
     result = [None] * len(users)
@@ -61,13 +72,16 @@ def infer(source, models, small, extra, blocked, out, threads, main_only=False):
             return
         x, ids, m = (np.concatenate(arrays) for arrays in zip(*pending))
         pending.clear()
-        values = score_batch(models, x, ids, m, users, blocked, threads)
+        values = scorer(models, x, ids, m, users, blocked, threads)
         for pos, value in zip(m[:, 0], values):
             if result[pos] is not None:
                 raise ValueError("Duplicate prediction")
             result[pos] = value
         done += len(m)
-        print(f"Scored {done:,}/{total:,} requests in {time.monotonic() - start:.1f}s", flush=True)
+        print(
+            f"Scored {done:,}/{total:,} requests in {time.monotonic() - start:.1f}s",
+            flush=True,
+        )
 
     for x, ids, _, m in source:
         if not len(m):
@@ -78,8 +92,15 @@ def infer(source, models, small, extra, blocked, out, threads, main_only=False):
     flush()
     if done != total:
         raise ValueError(f"Expected {total} requests, got {done}")
+    # Keep the verified Stepik rows byte-identical if full-batch AMP changes a tie.
+    if fixed is not None:
+        result = [
+            fixed.get(key, value) for key, value in zip(extra["request_id"], result)
+        ]
     by_id = dict(zip(extra["request_id"], result))
-    save_csv(out / "answer.csv", small["request_id"], [by_id[k] for k in small["request_id"]])
+    save_csv(
+        out / "answer.csv", small["request_id"], [by_id[k] for k in small["request_id"]]
+    )
     if not main_only:
         save_csv(out / "answer_extra.csv", extra["request_id"], result)
 
@@ -91,7 +112,8 @@ class StepikSubset:
         self.index = index
         self.markets = index.markets
         self.keep = np.isin(
-            extra["request_id"].to_numpy().astype(str), small["request_id"].to_numpy().astype(str)
+            extra["request_id"].to_numpy().astype(str),
+            small["request_id"].to_numpy().astype(str),
         )
 
     def get(self, key, market):
@@ -113,8 +135,12 @@ def main():
         action="store_true",
         help="Also compare Logloss and an equal-weight ensemble on validation",
     )
-    p.add_argument("--main-only", action="store_true", help="Only produce the Stepik file")
-    p.add_argument("--stage", choices=["all", "index", "train", "predict", "check"], default="all")
+    p.add_argument(
+        "--main-only", action="store_true", help="Only produce the Stepik file"
+    )
+    p.add_argument(
+        "--stage", choices=["all", "index", "train", "predict", "check"], default="all"
+    )
     args = p.parse_args()
     if args.threads < 1 or args.iterations < 1:
         p.error("threads and iterations must be positive")
