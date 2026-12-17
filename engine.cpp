@@ -22,6 +22,7 @@ inline float hours(int t) { return t == -NEVER ? -1.f : -t / 3600.f; }
 struct Action {
     int user, item, t, kind, loc;
 };
+#include "global.hpp"
 struct Visit {
     int item, first, last, view = -NEVER, fav = -NEVER, msg = -NEVER;
     int views = 0, recent = 0, dwell = 0;
@@ -35,6 +36,7 @@ struct Profile {
 struct Query {
     int pos, user, anchor, t;
     vector<int> truth;
+    int buyer=0;
 };
 struct Item {
     int raw, loc = 0, first = NEVER, last = -NEVER, last_msg = -NEVER;
@@ -68,6 +70,11 @@ struct Item {
         m24 += v.msg >= -D;
         m72 += v.msg >= -3 * D;
         last_msg = max(last_msg, v.msg);
+    }
+    int quick=0,converted=0,wide=0,narrow=0,rare=0,single=0;
+    float velocity() const {
+        return (m1*4.f+m6+f6*.45f+.12f*u6+.4f*fresh+.02f*u24)
+             * (1.f+4*(m24+.5f)/(u24+6.f))/(1.f+.08f*sqrtf(float(users)));
     }
     void popularity() {
         float traffic = 2 * u1 + u6 + .45f * u24 + .10f * u72 + .012f * users;
@@ -110,7 +117,11 @@ struct Market {
     vector<Visit> visits;
     vector<Profile> people;
     vector<Query> queries;
-    vector<int> popular;
+    bool graph=false;
+    const BuyerIndex *buyers=nullptr;
+    int cut=0;
+    vector<int> popular, rising;
+    unordered_map<int,unordered_map<int,int>> auxiliary;
     unordered_map<int, unordered_map<int, Transition>> transitions;
     unordered_map<int, vector<int>> local;
     // Reuse these tables across queries. Reset just the entries touched by a query.
@@ -128,6 +139,7 @@ struct Market {
 // At historical cutoffs the current catalog would leak survival information.
 // Use only items observed in the prefix, retaining unseen targets in the denominator.
 void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bool train) {
+    cut=cutoff;
     int n = history.shape(0);
     byid.reserve(n / 3 + catalog.shape(0));
     items.reserve(n / 4 + catalog.shape(0));
@@ -162,7 +174,7 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
     if (!train) {
         for (int r = 0; r < req.shape(0); r++) {
             auto p = req.data(r);
-            queries.push_back({p[0], -1, byid.at(p[2]), p[3], {}});
+            queries.push_back({p[0], -1, byid.at(p[2]), p[3], {}, p[1]});
             if (!wanted.emplace(p[1], int(queries.size() - 1)).second)
                 throw runtime_error("Expected one anchor per user and market");
         }
@@ -228,7 +240,7 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
                 sort(target.begin(), target.end());
                 target.erase(unique(target.begin(), target.end()), target.end());
                 if (!target.empty())
-                    queries.push_back({u, user, anchor, at, move(target)});
+                    queries.push_back({u, user, anchor, at, move(target), u});
             }
         } else if (!train) {
             auto pos = wanted.find(u);
@@ -238,8 +250,19 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
         sort(visits.begin() + start, visits.end(), [](const Visit &a, const Visit &b) {
             return tie(a.last, a.item) > tie(b.last, b.item);
         });
+        int sent=0;
+        if (graph) for (int j=start;j<end;++j) sent+=visits[j].contacted();
         for (int j = start; j < end; j++) {
             const auto &v = visits[j];
+            if(graph) {
+                auto &a=items[v.item];
+                a.wide+=end-start>=30;
+                a.narrow+=end-start<=3;
+                a.rare+=sent==1;
+                a.single+=(sent==1&&v.contacted());
+                a.quick+=(v.views>1&&v.last-v.first<600);
+                a.converted+=(v.liked()&&v.contacted()&&v.fav<=v.msg);
+            }
             auto &it = items[v.item];
             it.observe(v);
             it.postings.emplace_back(user, j);
@@ -247,6 +270,17 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
     }
     if (queries.empty())
         return;
+    if(graph && train) {
+        // Only auxiliary targets; never used in generating or sorting candidates.
+        unordered_map<int,int> eligible;
+        for(const auto &q:queries) eligible[q.pos]=1;
+        for(int i=0;i<n;i++){
+            auto a=history.data(i);
+            int t=a[3]-cutoff;
+            if(t>=0&&t<D&&a[4]!=MSG&&eligible.count(a[0]))
+                auxiliary[a[0]][a[1]] |= a[4]==FAV?4:2;
+        }
+    }
     // Exact local event order. Only the source anchors requested at this
     // cutoff need outgoing edges. No label or future event enters the counts.
     for (const auto &q : queries)
@@ -301,6 +335,22 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
         partial_sort(v.begin(), v.begin() + min(cap, int(v.size())), v.end(), cmp);
     };
     order(popular, 200);
+    if(graph) {
+        rising=popular;
+        auto score=[&](int i,int j){
+            auto a=items[i].velocity(), b=items[j].velocity();
+            return a==b?items[i].raw>items[j].raw:a>b;
+        };
+        int limit=min(120,int(rising.size()));
+        partial_sort(rising.begin(),rising.begin()+limit,rising.end(),score);
+        rising.resize(limit);
+        for(auto &item:items) if(item.postings.size()>64) {
+            auto &d=item.postings;
+            partial_sort(d.begin(),d.begin()+64,d.end(),[&](auto a,auto b){
+                return tie(visits[a.second].last,a.first)>tie(visits[b.second].last,b.first);
+            });
+        }
+    }
     for (auto &kv : local)
         order(kv.second, 110);
     peer_at.resize(people.size(), -1);
@@ -413,7 +463,9 @@ const vector<string> names = {"retrieval",
                               "contact_lift",
                               "category"};
 
-void Market::recommend(const Query &q, int k, int category, Output &out) {
+#include "graph.hpp"
+void Market::recommend(const Query &q, int requested, int category, Output &out) {
+    int k=graph?min(requested,280):requested;
     const auto &anchor = items[q.anchor];
     const Profile me = q.user < 0 ? Profile{0, 0} : people[q.user];
     int size = me.end - me.first, nmsg = 0, nfav = 0, recent = 0, anchor_contact = 0,
@@ -630,7 +682,9 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
         candidates.resize(first_count);
         candidates.insert(candidates.end(), extra.begin(), extra.end());
     }
-    int count = min(k, int(candidates.size()));
+    Graph extra(*this,q,me,candidates);
+    if(graph) extra.build(requested);
+    int count = min(requested, int(candidates.size()));
     out.meta.insert(out.meta.end(), {q.pos, int(q.truth.size()), count});
     for (int r = 0; r < count; r++) {
         auto &c = candidates[r];
@@ -746,9 +800,19 @@ void Market::recommend(const Query &q, int k, int category, Output &out) {
                            float(category)};
         if (sizeof(feature) / sizeof(float) != names.size())
             throw logic_error("Feature name mismatch");
-        out.features.insert(out.features.end(), begin(feature), end(feature));
+        out.features.insert(out.features.end(), begin(feature), end(feature)-1);
+        if(graph) extra.append(out.features,r,p);
+        out.features.push_back(float(category));
         out.ids.push_back(it.raw);
-        out.labels.push_back(binary_search(q.truth.begin(), q.truth.end(), it.raw));
+        int label=binary_search(q.truth.begin(), q.truth.end(), it.raw);
+        if(graph && cut<0) {
+            auto a=auxiliary.find(q.pos);
+            if(a!=auxiliary.end()) {
+                auto b=a->second.find(it.raw);
+                if(b!=a->second.end()) label|=b->second;
+            }
+        }
+        out.labels.push_back(label);
     }
     for (auto &c : candidates)
         cand_at[c.id] = -1;
@@ -764,7 +828,10 @@ template <class T> py::array_t<T> as_array(vector<T> &v, int width) {
     return a;
 }
 py::tuple make_candidates(Matrix history, Matrix catalog, Matrix requests, int cutoff, int category,
-                   int k) {
+                   int k,bool graph=false,const BuyerIndex *buyers=nullptr) {
+    static const int extra_width=int(graph_names().size());
+    int columns=graph?extra_width:int(names.size());
+    if(graph && k<280) throw invalid_argument("Graph requires at least 280 candidates");
     if (history.ndim() != 2 || history.shape(1) != 5 || catalog.ndim() != 2 ||
         catalog.shape(1) != 2 || requests.ndim() != 2 || requests.shape(1) != 4 || k < 1 ||
         cutoff > 0)
@@ -773,15 +840,20 @@ py::tuple make_candidates(Matrix history, Matrix catalog, Matrix requests, int c
     {
         py::gil_scoped_release release;
         Market market;
+        market.graph=graph;
+        market.buyers=buyers;
         market.index(history, catalog, requests, cutoff, cutoff < 0);
-        out.features.reserve(market.queries.size() * k * names.size());
+        out.features.reserve(market.queries.size() * min(k,128) * columns);
         for (auto &q : market.queries)
             market.recommend(q, k, category, out);
     }
-    return py::make_tuple(as_array(out.features, names.size()), as_array(out.ids, 1),
+    return py::make_tuple(as_array(out.features, columns), as_array(out.ids, 1),
                           as_array(out.labels, 1), as_array(out.meta, 3));
 }
 PYBIND11_MODULE(i2i, m) {
-    m.def("generate", &make_candidates);
+    py::class_<BuyerIndex>(m,"BuyerIndex").def(py::init<Matrix>());
+    m.def("generate",&make_candidates,py::arg("history"),py::arg("catalog"),py::arg("requests"),
+          py::arg("cutoff"),py::arg("category"),py::arg("k"),py::arg("graph")=false,py::arg("buyers")=nullptr);
+    m.attr("graph_features")=py::cast(graph_names());
     m.attr("features") = py::cast(names);
 }

@@ -16,7 +16,7 @@ K = 100
 NAMES = i2i.features
 
 
-def batches(index, day, threads, k=K):
+def batches(index, day, threads, k=K, graph=False, buyers=None):
     cats = {c: i for i, c in enumerate(sorted({m[0] for m in index.markets}))}
     order = list(range(len(index.markets)))
     if day == 0:
@@ -30,7 +30,7 @@ def batches(index, day, threads, k=K):
             index.get("req", j),
             round(-day * DAY),
             cats[index.markets[j][0]],
-            k,
+            k, graph, buyers,
         )
 
     with ThreadPoolExecutor(threads) as pool:
