@@ -1,0 +1,5 @@
+numpy==2.2.6
+polars==1.32.3
+catboost==1.2.8
+pyarrow==19.0.1
+pybind11==2.13.6
