@@ -42,7 +42,7 @@ class Panel:
                     m,
                 )
                 continue
-            values = np.zeros((*mask.shape, DIM), np.float16)
+            values = np.zeros((*mask.shape, self.x.shape[-1]), np.float16)
             values[mask] = self.x[offset : offset + n]
             offset += n
             yield (

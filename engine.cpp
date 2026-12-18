@@ -26,10 +26,13 @@ struct Action {
 struct Visit {
     int item, first, last, view = -NEVER, fav = -NEVER, msg = -NEVER;
     int views = 0, recent = 0, dwell = 0;
+    int elapsed=0,sessions=0,lastgap=0,maxgap=0;
+    unsigned days=0;
     int last_dwell = -1, previous = -1, next = -1;
     bool contacted() const { return msg != -NEVER; }
     bool liked() const { return fav != -NEVER; }
 };
+#include "pulse.hpp"
 struct Profile {
     int first, end;
 };
@@ -117,7 +120,9 @@ struct Market {
     vector<Visit> visits;
     vector<Profile> people;
     vector<Query> queries;
-    bool graph=false;
+    bool graph=false,boost=false;
+    vector<Pulse> pulses;
+    vector<int> lookup;
     const BuyerIndex *buyers=nullptr;
     int cut=0;
     vector<int> popular, rising;
@@ -130,6 +135,7 @@ struct Market {
         auto p = byid.emplace(raw, int(items.size()));
         if (p.second)
             items.push_back(Item{raw});
+        if(boost && p.second) pulses.emplace_back();
         return p.first->second;
     }
     void index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bool train);
@@ -203,6 +209,15 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
             auto &v = visits[idx];
             v.last = a.t;
             if (a.kind == VIEW) {
+                if(boost) {
+                    v.days|=1u<<min(31,(-a.t)/D);
+                    if(v.views) {
+                        v.lastgap=a.t-v.view;
+                        v.maxgap=max(v.maxgap,v.lastgap);
+                        v.sessions+=v.lastgap>1800;
+                    }
+                    if(i<m && events[i].user==u) v.elapsed+=min(300,events[i].t-a.t);
+                }
                 ++v.views;
                 v.recent += a.t >= -6 * H;
                 v.view = a.t;
@@ -265,6 +280,7 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
             }
             auto &it = items[v.item];
             it.observe(v);
+            if (boost) pulses[v.item].observe(v,sent);
             it.postings.emplace_back(user, j);
         }
     }
@@ -355,6 +371,7 @@ void Market::index(Matrix &history, Matrix &catalog, Matrix &req, int cutoff, bo
         order(kv.second, 110);
     peer_at.resize(people.size(), -1);
     cand_at.resize(items.size(), -1);
+    if(boost)lookup.resize(items.size(),-1);
 }
 
 const vector<string> names = {"retrieval",
@@ -464,6 +481,7 @@ const vector<string> names = {"retrieval",
                               "category"};
 
 #include "graph.hpp"
+#include "boost.hpp"
 void Market::recommend(const Query &q, int requested, int category, Output &out) {
     int k=graph?min(requested,280):requested;
     const auto &anchor = items[q.anchor];
@@ -684,6 +702,8 @@ void Market::recommend(const Query &q, int requested, int category, Output &out)
     }
     Graph extra(*this,q,me,candidates);
     if(graph) extra.build(requested);
+    LocalKernel kernel{*this,q,me,candidates};
+    if(boost)kernel.build();
     int count = min(requested, int(candidates.size()));
     out.meta.insert(out.meta.end(), {q.pos, int(q.truth.size()), count});
     for (int r = 0; r < count; r++) {
@@ -803,6 +823,7 @@ void Market::recommend(const Query &q, int requested, int category, Output &out)
         out.features.insert(out.features.end(), begin(feature), end(feature)-1);
         if(graph) extra.append(out.features,r,p);
         out.features.push_back(float(category));
+        if(boost)kernel.append(out.features,r);
         out.ids.push_back(it.raw);
         int label=binary_search(q.truth.begin(), q.truth.end(), it.raw);
         if(graph && cut<0) {
@@ -828,9 +849,11 @@ template <class T> py::array_t<T> as_array(vector<T> &v, int width) {
     return a;
 }
 py::tuple make_candidates(Matrix history, Matrix catalog, Matrix requests, int cutoff, int category,
-                   int k,bool graph=false,const BuyerIndex *buyers=nullptr) {
+                   int k,bool graph=false,const BuyerIndex *buyers=nullptr,bool boost=false) {
     static const int extra_width=int(graph_names().size());
     int columns=graph?extra_width:int(names.size());
+    if(boost && !graph)throw invalid_argument("boost requires graph");
+    if(boost) columns+=int(boost_features.size());
     if(graph && k<280) throw invalid_argument("Graph requires at least 280 candidates");
     if (history.ndim() != 2 || history.shape(1) != 5 || catalog.ndim() != 2 ||
         catalog.shape(1) != 2 || requests.ndim() != 2 || requests.shape(1) != 4 || k < 1 ||
@@ -841,6 +864,7 @@ py::tuple make_candidates(Matrix history, Matrix catalog, Matrix requests, int c
         py::gil_scoped_release release;
         Market market;
         market.graph=graph;
+        market.boost=boost;
         market.buyers=buyers;
         market.index(history, catalog, requests, cutoff, cutoff < 0);
         out.features.reserve(market.queries.size() * min(k,128) * columns);
@@ -853,7 +877,8 @@ py::tuple make_candidates(Matrix history, Matrix catalog, Matrix requests, int c
 PYBIND11_MODULE(i2i, m) {
     py::class_<BuyerIndex>(m,"BuyerIndex").def(py::init<Matrix>());
     m.def("generate",&make_candidates,py::arg("history"),py::arg("catalog"),py::arg("requests"),
-          py::arg("cutoff"),py::arg("category"),py::arg("k"),py::arg("graph")=false,py::arg("buyers")=nullptr);
+          py::arg("cutoff"),py::arg("category"),py::arg("k"),py::arg("graph")=false,py::arg("buyers")=nullptr,py::arg("boost")=false);
+    m.attr("boost_features")=py::cast(boost_features);
     m.attr("graph_features")=py::cast(graph_names());
     m.attr("features") = py::cast(names);
 }

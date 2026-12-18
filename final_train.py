@@ -87,12 +87,24 @@ def predict(model, panel, args):
     return out
 
 
-def fit(spec, bank, hours, valid, args, epochs):
+def fit(
+    spec,
+    bank,
+    hours,
+    valid,
+    args,
+    epochs,
+    *,
+    network=RankNet,
+    statistics=norm_stats,
+    batcher=device_batches,
+    loss_fn=objective,
+):
     seed = spec["seed"]
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    stats = norm_stats([bank[h] for h in hours], seed)
-    model = RankNet(spec, args.categories, stats).to(args.dev)
+    stats = statistics([bank[h] for h in hours], seed)
+    model = network(spec, args.categories, stats).to(args.dev)
     opt = torch.optim.AdamW(model.parameters(), lr=spec["lr"], weight_decay=0.02)
     scaler = torch.amp.GradScaler("cuda", enabled=args.amp)
     history = []
@@ -108,13 +120,13 @@ def fit(spec, bank, hours, valid, args, epochs):
         model.train()
         running = torch.zeros((), device=args.dev)
         count = 0
-        for x, mask, events, rel, corr in device_batches(bank, hours, args, rng):
+        for x, mask, events, rel, corr in batcher(bank, hours, args, rng):
             if count % 64 == 0:
                 guard(args, args.reserve)
             opt.zero_grad(set_to_none=True)
             with torch.autocast(args.dev.type, dtype=torch.float16, enabled=args.amp):
                 scores, aux = model(x, mask)
-            loss = objective(scores, aux, events, mask, rel, corr, spec)
+            loss = loss_fn(scores, aux, events, mask, rel, corr, spec)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.5)
